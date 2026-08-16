@@ -1,0 +1,189 @@
+import cv2
+import numpy as np
+import os
+import time
+
+# ==========================================
+# 1. LOAD DATABASE
+# ==========================================
+def load_database(csv_filename="users_data.csv"):
+    db_embeddings = {}
+    db_names = {}
+    
+    if not os.path.isfile(csv_filename):
+        print(f"Error: Database '{csv_filename}' not found!")
+        return db_embeddings, db_names
+
+    with open(csv_filename, 'r') as f:
+        lines = f.readlines()
+        
+    for line in lines[1:]: 
+        line = line.strip()
+        if not line: continue
+            
+        parts = line.split(',')
+        userid, name = parts[0], parts[1]
+        vector = np.array(parts[2:], dtype=np.float32).reshape(1, 128)
+        db_embeddings[userid] = vector
+        db_names[userid] = name
+        
+    return db_embeddings, db_names
+
+# ==========================================
+# 2. HELPER FUNCTIONS
+# ==========================================
+def resize(img, max_size=800):
+    height, width = img.shape[:2]
+    if max(height, width) > max_size:
+        scale = max_size / max(height, width)
+        new_width = int(width * scale)
+        new_height = int(height * scale)
+        return cv2.resize(img, (new_width, new_height))
+    return img
+
+def get_minifasnet_crop(frame, face_box, scale=2.7):
+    x, y, w, h = map(int, face_box)
+    img_h, img_w = frame.shape[:2]
+
+    cx, cy = x + w // 2, y + h // 2
+    side = int(max(w, h) * scale)
+    side = min(side, img_w, img_h)
+    half = side // 2
+
+    x1, y1 = cx - half, cy - half
+    x2, y2 = x1 + side, y1 + side
+
+    if x1 < 0: x2 -= x1; x1 = 0
+    if y1 < 0: y2 -= y1; y1 = 0
+    if x2 > img_w: x1 -= (x2 - img_w); x2 = img_w
+    if y2 > img_h: y1 -= (y2 - img_h); y2 = img_h
+
+    crop = frame[y1:y2, x1:x2]
+    return cv2.resize(crop, (80, 80))
+
+# ==========================================
+# 3. LIVE STREAM LOGIC
+# ==========================================
+def verify_live_stream(stream_url):
+    db_embeddings, db_names = load_database()
+    if not db_embeddings:
+        return
+
+    # Initialize Models in RAM once
+    print("Loading AI Models...")
+    detector = cv2.FaceDetectorYN.create("face_detection_yunet_2023mar.onnx", "", (320, 320))
+    spoof_net = cv2.dnn.readNet("MiniFASNetV2.onnx")
+    recognizer = cv2.FaceRecognizerSF.create("face_recognition_sface_2021dec.onnx", "")
+    
+    threshold = 0.363  # SFace cosine similarity threshold
+
+    print(f"Connecting to stream: {stream_url}")
+    cap = cv2.VideoCapture(stream_url)
+    # Force OpenCV to only keep the absolute newest frame in memory
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    
+    while not cap.isOpened():
+        print("Error: Could not open video stream.")
+        time.sleep(1)
+
+    print("System active. Press Ctrl+C in the console to stop.\n")
+
+    try:
+        while True:
+            print("Taking picture...")
+            loop_start_time = time.time()
+            
+            # Flush the buffer to get the absolute latest frame
+            for _ in range(10):
+                cap.grab()
+            ret, frame = cap.retrieve()
+            
+            if not ret or frame is None:
+                print("Error: Failed to retrieve frame. Retrying...")
+                time.sleep(1)
+                continue
+
+            # Apply your safe resize logic to cap max resolution
+            frame = resize(frame)
+            
+            # Create a smaller copy purely for faster detection
+            det_w, det_h = 320, 240
+            orig_h, orig_w = frame.shape[:2]
+            scale_x = orig_w / det_w
+            scale_y = orig_h / det_h
+            
+            small_frame = cv2.resize(frame, (det_w, det_h))
+            detector.setInputSize((det_w, det_h))
+
+            _, faces = detector.detect(small_frame)
+
+            if faces is not None:
+                # Target the first face found and create a clean copy
+                face = faces[0].copy()
+                
+                # Scale coordinates back up to your resized frame
+                face[0] *= scale_x  
+                face[1] *= scale_y  
+                face[2] *= scale_x  
+                face[3] *= scale_y  
+
+                for j in range(4, 14):
+                    if j % 2 == 0:
+                        face[j] *= scale_x 
+                    else:
+                        face[j] *= scale_y 
+
+                # Anti-Spoofing Check
+                face_crop = get_minifasnet_crop(frame, face[0:4])
+                blob = cv2.dnn.blobFromImage(face_crop, 1.0, (80, 80), (0,0,0), swapRB=False, crop=False)
+                spoof_net.setInput(blob)
+                raw_preds = spoof_net.forward()
+                
+                e_x = np.exp(raw_preds[0] - np.max(raw_preds[0]))
+                probs = e_x / e_x.sum()
+                live_score = probs[1]
+                
+                if live_score <= 0.90:
+                    print(f"Result: SPOOF DETECTED ({live_score*100:.1f}%)")
+                    time.sleep(1)
+                    continue
+
+                # Recognition (Best Match)
+                aligned_face = recognizer.alignCrop(frame, face)
+                target_embedding = recognizer.feature(aligned_face)
+
+                best_match_name = "Unknown"
+                highest_score = -1.0
+
+                for uid, db_emb in db_embeddings.items():
+                    score = recognizer.match(target_embedding, db_emb, cv2.FaceRecognizerSF_FR_COSINE)
+                    if score > highest_score:
+                        highest_score = score
+                        best_match_name = db_names[uid]
+
+                if highest_score >= threshold:
+                    print(f"Result: Match found! {best_match_name} (Score: {highest_score:.3f})")
+                else:
+                    print(f"Result: Unknown user. Best score was {highest_score:.3f}")
+            else:
+                print("Result: No face detected.")
+
+            print("-" * 30)
+            process_time = time.time() - loop_start_time
+            
+            # If it processed in 0.2 seconds, wait 0.8 seconds to hit exactly 1s interval.
+            # If it took 1.5 seconds to process, sleep_time becomes 0, so it instantly grabs the next frame.
+            sleep_time = max(0.0, 1.0 - process_time)
+            
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    except KeyboardInterrupt:
+        print("\nStopping Live Verification System.")
+    finally:
+        cap.release()
+
+if __name__ == "__main__":
+    stream_url =  "http://10.175.90.100:4747/video" 
+    verify_live_stream(stream_url)
+    
