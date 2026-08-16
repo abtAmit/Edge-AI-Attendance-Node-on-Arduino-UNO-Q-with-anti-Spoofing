@@ -1,0 +1,15 @@
+profiles:
+  default:
+    fqbn: 
+    platforms:
+      - platform: arduino:zephyr
+    libraries:
+      - dependency: Adafruit BusIO (1.17.4)
+      - Adafruit GFX Library (1.12.6)
+      - Adafruit ILI9341 (1.6.3)
+      - dependency: Adafruit SH110X (2.1.15)
+      - dependency: Adafruit STMPE610 (1.1.6)
+      - dependency: Adafruit TSC2007 (1.1.2)
+      - dependency: Adafruit TouchScreen (1.1.6)
+
+default_profile: default
